@@ -1,0 +1,1847 @@
+name: Build ZokiiCorsa (GoldHEN PRX) + Mods
+
+# ملف واحد فقط: كل الكود مضمّن جوّاه، ما تحتاج ترفع أي ملف ثاني.
+# المحرك بيكتشف طول الـ prologue لحاله (Stolen_*=0 = auto)، ما بتحتاج Ghidra.
+#
+# تشغيل عادي  : push  -> بيبني الـ PRX
+# مع مودات PC : Actions > Build ZokiiCorsa > Run workflow
+#               وحط روابط مباشرة (zip/7z/rar) للمودات، رابط بكل سطر.
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      mod_urls:
+        description: "روابط مباشرة لمودات PC (سيارات/حلبات) - رابط بكل سطر"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      MOD_URLS: ${{ inputs.mod_urls }}
+
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 llvm-18 make zip unzip jq p7zip-full curl
+          clang++-18 --version | sed -n '1,1p'
+          ld.lld-18 --version | sed -n '1,1p'
+          echo "CXX=clang++-18" >> "$GITHUB_ENV"
+          echo "LD=ld.lld-18" >> "$GITHUB_ENV"
+
+      - name: Write embedded sources
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          cat > work/main.cpp <<'__ACML_EOF__'
+          // main.cpp - Assetto Corsa (PS4) mod / path-redirection loader for GoldHEN.
+          //
+          // Flow:
+          //   module_start (GoldHEN) -> spawn detached init thread -> return immediately
+          //   init thread: mkdirs -> config.ini -> logger -> hooks
+          //   module_stop            -> deactivate -> restore bytes -> drain in-flight calls
+          //
+          // Redirect rule:  /app0/content/{cars,tracks}/<rest>
+          //            ->   <CustomModPath>/{cars,tracks}/<rest>   (only if that is a REGULAR FILE)
+          // Anything else (missing file, directory, write-open, ".." in path) passes
+          // through untouched, so the game never sees a failure we introduced.
+
+          #include "hooks.h"
+          #include "ini_parser.h"
+          #include "logger.h"
+          #include "orbis_compat.h"
+
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <string.h>
+
+          // ---------------------------------------------------------------------------
+          // GoldHEN plugin metadata (read by the GoldHEN plugin manager)
+          // ---------------------------------------------------------------------------
+          extern "C" {
+          PLUGIN_PUBLIC const char* g_pluginName    = "ZokiiCorsa";
+          PLUGIN_PUBLIC const char* g_pluginDesc    = "Assetto Corsa path-redirection mod loader";
+          PLUGIN_PUBLIC const char* g_pluginAuth    = "Zokii";
+          PLUGIN_PUBLIC uint32_t    g_pluginVersion = 0x00000100; // 1.00
+          }
+
+          namespace {
+
+          // ---------------------------------------------------------------------------
+          // Constants
+          // ---------------------------------------------------------------------------
+          constexpr const char* kConfigPath     = "/data/GoldHEN/plugins/ZokiiCorsa/config.ini";
+          constexpr const char* kLogDir         = "/data/GoldHEN/plugins/logs";
+          constexpr const char* kLogFile        = "/data/GoldHEN/plugins/logs/ZokiiCorsa.log";
+          constexpr const char* kDefaultModRoot = "/data/GoldHEN/plugins/ZokiiCorsa/";
+          constexpr size_t      kPathMax        = 1024;
+
+          // --- Offsets / prologue sizes (fill from Ghidra / objdump) -----------------
+          // Stolen-byte counts for libkernel exports. 0 = AUTO (the engine decodes the
+          // prologue itself - no disassembly needed). Override at runtime in config.ini:
+          //   Stolen_<symbol>=NN   force a length (instruction boundary, 14..32)
+          //   Stolen_<symbol>=-1   disable that hook
+          constexpr size_t kStolen_sceKernelOpen = 0; // 0 = auto
+          constexpr size_t kStolen_open = 0; // 0 = auto
+          constexpr size_t kStolen_sceKernelStat = 0; // 0 = auto
+          constexpr size_t kStolen_stat = 0; // 0 = auto
+
+          // Optional: hook an internal AC file-loader in the eboot (0 = disabled).
+          constexpr uintptr_t kOffsetEbootFileLoader = 0; // TODO: REPLACE_WITH_ACTUAL_EBOOT_OFFSET
+          constexpr size_t    kStolenEbootFileLoader = 0; // TODO: REPLACE_WITH_STOLEN_BYTE_COUNT
+
+          // ---------------------------------------------------------------------------
+          // Config
+          // ---------------------------------------------------------------------------
+          struct ModConfig {
+              bool   enableRedirection = true;
+              bool   enableDebugLog    = true;
+              bool   logPassthrough    = false; // noisy: log every watched path that was NOT redirected
+              long   hookDelayMs       = 0;
+              char   modRoot[256]      = {0};
+          };
+
+          ModConfig g_cfg;
+
+          // ---------------------------------------------------------------------------
+          // Runtime state
+          // ---------------------------------------------------------------------------
+          int g_started   = 0; // PluginInit called
+          int g_initDone  = 0; // init thread finished
+          int g_active    = 0; // redirection live
+          int g_inFlight  = 0; // detours currently executing
+
+          using OpenFn   = int (*)(const char*, int, int);
+          using StatFn   = int (*)(const char*, void*);
+          using LoaderFn = uint64_t (*)(const char*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+
+          // Trampolines to the originals. Deliberately never nulled after unhook:
+          // a thread may still be mid-call.
+          OpenFn   g_realSceOpen = nullptr;
+          OpenFn   g_realOpen    = nullptr;
+          StatFn   g_realSceStat = nullptr;
+          StatFn   g_realStat    = nullptr;
+          LoaderFn g_realLoader  = nullptr;
+
+          struct InFlight {
+              InFlight() { __atomic_add_fetch(&g_inFlight, 1, __ATOMIC_ACQ_REL); }
+              ~InFlight() { __atomic_sub_fetch(&g_inFlight, 1, __ATOMIC_ACQ_REL); }
+          };
+
+          // ---------------------------------------------------------------------------
+          // Path redirection
+          // ---------------------------------------------------------------------------
+          struct Rule {
+              const char* src;
+              size_t      srcLen;
+              const char* sub;
+          };
+
+          constexpr Rule kRules[] = {
+              {"/app0/content/cars/",   sizeof("/app0/content/cars/") - 1,   "cars/"},
+              {"/app0/content/tracks/", sizeof("/app0/content/tracks/") - 1, "tracks/"},
+          };
+
+          // True if any path segment is exactly "..". Blocks escaping the mod root.
+          bool HasDotDotSegment(const char* s) {
+              for (const char* p = s; *p; ++p) {
+                  const bool segStart = (p == s) || (*(p - 1) == '/');
+                  if (segStart && p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == '\0')) return true;
+              }
+              return false;
+          }
+
+          bool BuildRedirectPath(const char* path, char* out, size_t outSize) {
+              if (!path || !out || outSize == 0) return false;
+              for (const Rule& r : kRules) {
+                  if (strncmp(path, r.src, r.srcLen) != 0) continue;
+                  const char* rest = path + r.srcLen;
+                  if (*rest == '\0' || HasDotDotSegment(rest)) return false;
+                  const int n = snprintf(out, outSize, "%s%s%s", g_cfg.modRoot, r.sub, rest);
+                  return n > 0 && static_cast<size_t>(n) < outSize;
+              }
+              return false;
+          }
+
+          bool IsWatched(const char* path) {
+              if (!path) return false;
+              for (const Rule& r : kRules)
+                  if (strncmp(path, r.src, r.srcLen) == 0) return true;
+              return false;
+          }
+
+          // Decide whether `path` should be redirected; writes the new path to `out`.
+          bool ResolveRedirect(const char* path, char* out, size_t outSize) {
+              if (!__atomic_load_n(&g_active, __ATOMIC_ACQUIRE) || !path) return false;
+              if (!BuildRedirectPath(path, out, outSize)) return false;
+
+              // Use the ORIGINAL stat for the existence check (never re-enters our hook).
+              StatFn stat = g_realSceStat ? g_realSceStat : &Orbis_Stat;
+
+              oc::StatBuf st;
+              const int rc = stat(out, &st);
+              if (rc < 0) {
+                  if (g_cfg.logPassthrough) logx::Info("PASS  (no mod file) %s", path);
+                  return false;
+              }
+              if (!st.IsRegular()) { // directories etc: never redirect (would hide the stock content)
+                  if (g_cfg.logPassthrough) logx::Info("PASS  (not a regular file) %s", out);
+                  return false;
+              }
+              return true;
+          }
+
+          // ---------------------------------------------------------------------------
+          // Detours
+          // ---------------------------------------------------------------------------
+          int HandleOpen(OpenFn real, const char* path, int flags, int mode, const char* tag) {
+              if (!real) return oc::kErrInval;
+
+              // Only read-only opens are redirected; never let the game write into /data via this path.
+              if (path && (flags & oc::kOpenAccMode) == oc::kOpenRdOnly) {
+                  char redirected[kPathMax];
+                  if (ResolveRedirect(path, redirected, sizeof(redirected))) {
+                      const int fd = real(redirected, flags, mode);
+                      if (fd >= 0) {
+                          logx::Info("%s REDIRECT %s -> %s (fd=%d)", tag, path, redirected, fd);
+                          return fd;
+                      }
+                      logx::Error("%s redirected open FAILED rc=0x%08x (%s); falling back to original",
+                                  tag, static_cast<unsigned>(fd), redirected);
+                  }
+              } else if (g_cfg.logPassthrough && IsWatched(path)) {
+                  logx::Info("%s PASS  (non read-only open) %s", tag, path);
+              }
+              return real(path, flags, mode);
+          }
+
+          int HandleStat(StatFn real, const char* path, void* st, const char* tag) {
+              if (!real) return oc::kErrInval;
+              char redirected[kPathMax];
+              if (ResolveRedirect(path, redirected, sizeof(redirected))) {
+                  const int rc = real(redirected, st);
+                  if (rc >= 0) {
+                      if (g_cfg.logPassthrough) logx::Info("%s REDIRECT %s -> %s", tag, path, redirected);
+                      return rc;
+                  }
+              }
+              return real(path, st);
+          }
+
+          int Hook_sceKernelOpen(const char* p, int f, int m) { InFlight g; return HandleOpen(g_realSceOpen, p, f, m, "sceKernelOpen"); }
+          int Hook_open(const char* p, int f, int m)          { InFlight g; return HandleOpen(g_realOpen, p, f, m, "open"); }
+          int Hook_sceKernelStat(const char* p, void* s)      { InFlight g; return HandleStat(g_realSceStat, p, s, "sceKernelStat"); }
+          int Hook_stat(const char* p, void* s)               { InFlight g; return HandleStat(g_realStat, p, s, "stat"); }
+
+          // Optional eboot loader hook.
+          // ASSUMPTION (verify in Ghidra!): arg0 (rdi) is a `const char*` path and the
+          // function takes <= 6 integer register args. Adjust the signature to the real one.
+          uint64_t Hook_EbootLoader(const char* path, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+              InFlight g;
+              if (!g_realLoader) return 0;
+              char redirected[kPathMax];
+              if (ResolveRedirect(path, redirected, sizeof(redirected))) {
+                  logx::Info("EbootLoader REDIRECT %s -> %s", path, redirected);
+                  return g_realLoader(redirected, a1, a2, a3, a4, a5);
+              }
+              return g_realLoader(path, a1, a2, a3, a4, a5);
+          }
+
+          // ---------------------------------------------------------------------------
+          // Hook table
+          // ---------------------------------------------------------------------------
+          struct LibHook {
+              const char*        symbol;
+              void*              detour;
+              void**             realSlot;
+              size_t             defaultStolen;
+              hooks::InlineHook  hook;
+          };
+
+          LibHook g_libHooks[] = {
+              {"sceKernelOpen", reinterpret_cast<void*>(&Hook_sceKernelOpen), reinterpret_cast<void**>(&g_realSceOpen),  kStolen_sceKernelOpen, {}},
+              {"open",          reinterpret_cast<void*>(&Hook_open),          reinterpret_cast<void**>(&g_realOpen),     kStolen_open,          {}},
+              {"sceKernelStat", reinterpret_cast<void*>(&Hook_sceKernelStat), reinterpret_cast<void**>(&g_realSceStat),  kStolen_sceKernelStat, {}},
+              {"stat",          reinterpret_cast<void*>(&Hook_stat),          reinterpret_cast<void**>(&g_realStat),     kStolen_stat,          {}},
+          };
+          constexpr size_t kLibHookCount = sizeof(g_libHooks) / sizeof(g_libHooks[0]);
+
+          hooks::InlineHook g_ebootHook;
+
+          // ---------------------------------------------------------------------------
+          // Filesystem / config helpers
+          // ---------------------------------------------------------------------------
+          void MakeDirs(const char* path) {
+              char tmp[kPathMax];
+              snprintf(tmp, sizeof(tmp), "%s", path);
+              for (char* p = tmp + 1; *p; ++p) {
+                  if (*p == '/') {
+                      *p = '\0';
+                      Orbis_Mkdir(tmp, 0777); // EEXIST is fine
+                      *p = '/';
+                  }
+              }
+              Orbis_Mkdir(tmp, 0777);
+          }
+
+          void WriteDefaultConfig(const char* path) {
+              static const char kDefault[] =
+                  "; ZokiiCorsa - Assetto Corsa PS4 mod loader\n"
+                  "EnableModRedirection=1\n"
+                  "EnableDebugLogging=1\n"
+                  "CustomModPath=/data/GoldHEN/plugins/ZokiiCorsa/\n"
+                  "; LogPassthrough=1   ; log every watched path that was NOT redirected (very noisy)\n"
+                  "; HookDelayMs=0      ; delay before hooks are installed\n"
+                  "; Stolen_sceKernelOpen=0   ; 0 = auto-detect (default), N = force N bytes, -1 = disable hook\n"
+                  "; Stolen_open=0\n"
+                  "; Stolen_sceKernelStat=0\n"
+                  "; Stolen_stat=0\n";
+              const int fd = Orbis_Open(path, oc::kOpenWrOnly | oc::kOpenCreat | oc::kOpenTrunc, 0666);
+              if (fd < 0) return;
+              Orbis_Write(fd, kDefault, sizeof(kDefault) - 1);
+              Orbis_Close(fd);
+          }
+
+          void ApplyConfig(const ini::IniFile& ini) {
+              g_cfg.enableRedirection = ini.GetBool("", "EnableModRedirection", true);
+              g_cfg.enableDebugLog    = ini.GetBool("", "EnableDebugLogging", true);
+              g_cfg.logPassthrough    = ini.GetBool("", "LogPassthrough", false);
+              g_cfg.hookDelayMs       = ini.GetInt("", "HookDelayMs", 0);
+              if (g_cfg.hookDelayMs < 0) g_cfg.hookDelayMs = 0;
+              if (g_cfg.hookDelayMs > 60000) g_cfg.hookDelayMs = 60000;
+
+              const char* root = ini.GetString("", "CustomModPath", kDefaultModRoot);
+              if (!root || root[0] != '/') root = kDefaultModRoot;
+              snprintf(g_cfg.modRoot, sizeof(g_cfg.modRoot), "%s", root);
+
+              size_t n = strlen(g_cfg.modRoot);
+              if (n == 0 || g_cfg.modRoot[n - 1] != '/') {
+                  if (n + 1 < sizeof(g_cfg.modRoot)) {
+                      g_cfg.modRoot[n] = '/';
+                      g_cfg.modRoot[n + 1] = '\0';
+                  }
+              }
+          }
+
+          // ---------------------------------------------------------------------------
+          // Hook installation / removal
+          // ---------------------------------------------------------------------------
+          int InstallAllHooks(const ini::IniFile& ini) {
+              int ok = 0;
+
+              for (size_t i = 0; i < kLibHookCount; ++i) {
+                  LibHook& lh = g_libHooks[i];
+
+                  char key[64];
+                  snprintf(key, sizeof(key), "Stolen_%s", lh.symbol);
+                  const long stolen = ini.GetInt("", key, static_cast<long>(lh.defaultStolen));
+                  if (stolen < 0) {
+                      logx::Info("hook %s disabled by config (Stolen_%s=%ld)", lh.symbol, lh.symbol, stolen);
+                      continue;
+                  }
+
+                  void* addr = hooks::FindExport("libkernel", lh.symbol);
+                  if (!addr) continue;
+
+                  if (hooks::InstallInlineHook(&lh.hook, lh.symbol, addr, lh.detour,
+                                               static_cast<size_t>(stolen), lh.realSlot)) {
+                      ++ok;
+                      if (strcmp(lh.symbol, "sceKernelOpen") == 0) {
+                          // From now on the logger uses the original open -> no self-recursion.
+                          logx::SetOpenFunction(g_realSceOpen);
+                      }
+                  }
+              }
+
+              // Optional internal eboot hook
+              if (kOffsetEbootFileLoader != 0 && kStolenEbootFileLoader != 0) {
+                  const uintptr_t base = hooks::GetEbootBase();
+                  if (base) {
+                      void* addr = reinterpret_cast<void*>(base + kOffsetEbootFileLoader);
+                      if (hooks::InstallInlineHook(&g_ebootHook, "EbootFileLoader", addr,
+                                                   reinterpret_cast<void*>(&Hook_EbootLoader),
+                                                   kStolenEbootFileLoader, reinterpret_cast<void**>(&g_realLoader))) {
+                          ++ok;
+                      }
+                  } else {
+                      logx::Error("eboot base not found; EbootFileLoader hook skipped");
+                  }
+              }
+              return ok;
+          }
+
+          void RemoveAllHooks() {
+              hooks::RemoveInlineHook(&g_ebootHook);
+              for (size_t i = kLibHookCount; i-- > 0;) hooks::RemoveInlineHook(&g_libHooks[i].hook);
+          }
+
+          // ---------------------------------------------------------------------------
+          // Init thread
+          // ---------------------------------------------------------------------------
+          void RunInit() {
+              MakeDirs(kLogDir);
+              logx::Configure(kLogFile, true); // enabled until config says otherwise
+              logx::Info("=== ZokiiCorsa v1.00 starting ===");
+
+              MakeDirs(kDefaultModRoot);
+
+              ini::IniFile ini;
+              if (!ini.LoadFromFile(kConfigPath)) {
+                  logx::Info("config.ini missing/unreadable at %s; writing defaults", kConfigPath);
+                  WriteDefaultConfig(kConfigPath);
+                  ini.LoadFromString("", 0);
+              }
+              ApplyConfig(ini);
+              logx::SetEnabled(g_cfg.enableDebugLog);
+
+              // These two lines are only visible if debug logging stays enabled.
+              logx::Info("config: redirect=%d debug=%d passthrough=%d delay=%ldms root=%s",
+                         g_cfg.enableRedirection, g_cfg.enableDebugLog, g_cfg.logPassthrough,
+                         g_cfg.hookDelayMs, g_cfg.modRoot);
+
+              if (!g_cfg.enableRedirection) {
+                  logx::Info("EnableModRedirection=0 -> plugin idle");
+                  return;
+              }
+
+              if (g_cfg.hookDelayMs > 0) Orbis_Usleep(static_cast<unsigned>(g_cfg.hookDelayMs) * 1000u);
+
+              __atomic_store_n(&g_active, 1, __ATOMIC_RELEASE);
+              const int installed = InstallAllHooks(ini);
+              if (installed == 0) {
+                  __atomic_store_n(&g_active, 0, __ATOMIC_RELEASE);
+                  logx::Error("no hooks installed - see the log above for the reason; try Stolen_<symbol>=-1 on the failing hook");
+              } else {
+                  logx::Info("ready: %d hook(s) active", installed);
+              }
+          }
+
+          void* InitThread(void*) {
+              RunInit();
+              __atomic_store_n(&g_initDone, 1, __ATOMIC_RELEASE);
+              return nullptr;
+          }
+
+          int PluginInit() {
+              if (__atomic_exchange_n(&g_started, 1, __ATOMIC_ACQ_REL)) return 0; // idempotent
+
+              void* thr = nullptr;
+              const int rc = Orbis_PthreadCreate(&thr, nullptr, &InitThread, nullptr, "ZokiiCorsaInit");
+              if (rc != 0 || !thr) {
+                  __atomic_store_n(&g_started, 0, __ATOMIC_RELEASE);
+                  return -1;
+              }
+              Orbis_PthreadDetach(thr); // detached: never blocks game boot, nothing to join
+              return 0;
+          }
+
+          int PluginStop() {
+              if (!__atomic_load_n(&g_started, __ATOMIC_ACQUIRE)) return 0;
+
+              // 1) let the init thread finish (max ~5 s) so we never unhook half-installed state
+              for (int i = 0; i < 5000 && !__atomic_load_n(&g_initDone, __ATOMIC_ACQUIRE); ++i) Orbis_Usleep(1000);
+
+              // 2) stop redirecting, restore memory
+              __atomic_store_n(&g_active, 0, __ATOMIC_RELEASE);
+              RemoveAllHooks();
+
+              // 3) drain detours that are still executing (max ~2 s)
+              for (int i = 0; i < 2000 && __atomic_load_n(&g_inFlight, __ATOMIC_ACQUIRE) > 0; ++i) Orbis_Usleep(1000);
+
+              logx::Info("=== ZokiiCorsa stopped (in-flight=%d) ===", __atomic_load_n(&g_inFlight, __ATOMIC_ACQUIRE));
+
+              __atomic_store_n(&g_initDone, 0, __ATOMIC_RELEASE);
+              __atomic_store_n(&g_started, 0, __ATOMIC_RELEASE);
+              return 0;
+          }
+
+          } // namespace
+
+          // ---------------------------------------------------------------------------
+          // Exported entry points
+          //   GoldHEN calls module_start / module_stop. plugin_init / plugin_stop are
+          //   thin aliases for callers that expect those names.
+          // ---------------------------------------------------------------------------
+          extern "C" {
+
+          // OpenOrbis' crtlib.o ALSO defines module_start/module_stop (runtime init). The
+          // build renames those two symbols to crt_module_start / crt_module_stop, so we
+          // own the real entry points and still run the toolchain's init/fini code.
+          // Weak: if the toolchain has no such symbols the pointers are simply null.
+          int crt_module_start(size_t argc, const void* args) __attribute__((weak));
+          int crt_module_stop(size_t argc, const void* args)  __attribute__((weak));
+
+          PLUGIN_PUBLIC int module_start(size_t argc, const void* args) {
+              if (crt_module_start) crt_module_start(argc, args);
+              return PluginInit();
+          }
+          PLUGIN_PUBLIC int module_stop(size_t argc, const void* args) {
+              const int rc = PluginStop();
+              if (crt_module_stop) crt_module_stop(argc, args);
+              return rc;
+          }
+
+          PLUGIN_PUBLIC int plugin_init(void) { return PluginInit(); }
+          PLUGIN_PUBLIC int plugin_stop(void) { return PluginStop(); }
+
+          } // extern "C"
+          __ACML_EOF__
+
+          cat > work/hooks.cpp <<'__ACML_EOF__'
+          // hooks.cpp - inline detour engine for x86_64 Orbis (AMD Jaguar).
+          #include "hooks.h"
+          #include "logger.h"
+          #include "x86_len.h"
+
+          #include <string.h>
+
+          namespace hooks {
+
+          namespace {
+
+          constexpr size_t kPoolSize  = 0x4000;
+          constexpr int    kMaxPools  = 8;
+          constexpr intptr_t kNearRange = 0x7FF00000; // stay inside +-2 GiB for rel32 / RIP-relative fixups
+
+          struct Pool {
+              uint8_t* base;
+              size_t   used;
+          };
+          Pool g_pools[kMaxPools];
+          int  g_poolCount = 0;
+
+          // Layout of SceKernelVirtualQueryInfo (0x48 bytes).
+          struct VirtualQueryInfo {
+              void*    start;
+              void*    end;
+              int64_t  offset;
+              int32_t  protection;
+              int32_t  memoryType;
+              uint32_t flags;        // isFlexible/isDirect/isStack/isPooled/isCommitted bitfield
+              char     name[32];
+          };
+
+          inline uintptr_t AlignDown(uintptr_t v) { return v & ~(static_cast<uintptr_t>(kPageSize) - 1); }
+          inline uintptr_t AlignUp(uintptr_t v) { return AlignDown(v + kPageSize - 1); }
+
+          // jmp qword ptr [rip+0] ; .quad dest   (14 bytes, clobbers nothing)
+          void WriteAbsJmp(uint8_t* at, const void* dest) {
+              at[0] = 0xFF;
+              at[1] = 0x25;
+              at[2] = at[3] = at[4] = at[5] = 0x00;
+              memcpy(at + 6, &dest, sizeof(dest));
+          }
+
+          bool IsNear(const void* a, const void* b) {
+              const intptr_t d = reinterpret_cast<intptr_t>(a) - reinterpret_cast<intptr_t>(b);
+              return d > -kNearRange && d < kNearRange;
+          }
+
+          bool PoolIsNear(const Pool& p, const void* target) {
+              return IsNear(p.base, target) && IsNear(p.base + kPoolSize, target);
+          }
+
+          // Map a new RWX pool, trying to place it close to `hintNear` (needed when a
+          // relocated instruction uses RIP-relative addressing). Pools that did not land
+          // close enough are kept as general-purpose pools.
+          bool AddPool(const void* hintNear, bool wantNear) {
+              if (g_poolCount >= kMaxPools) return false;
+
+              const int attempts = (wantNear && hintNear) ? 12 : 1;
+              for (int i = 0; i < attempts && g_poolCount < kMaxPools; ++i) {
+                  void* hint = nullptr;
+                  if (wantNear && hintNear) {
+                      const intptr_t step = static_cast<intptr_t>(0x2000000) * (i / 2 + 1); // 32 MiB steps
+                      intptr_t h = reinterpret_cast<intptr_t>(hintNear) + ((i & 1) ? step : -step);
+                      h &= ~static_cast<intptr_t>(kPageSize - 1);
+                      hint = reinterpret_cast<void*>(h);
+                  }
+                  void* res = nullptr;
+                  const int rc = Orbis_Mmap(hint, kPoolSize, oc::kProtRWX, oc::kMapPrivate | oc::kMapAnon, -1, 0, &res);
+                  if (rc != 0 || !res) {
+                      logx::Error("trampoline pool mmap(RWX) failed rc=0x%08x (firmware/jailbreak refuses RWX?)",
+                                  static_cast<unsigned>(rc));
+                      return false;
+                  }
+                  memset(res, 0xCC, kPoolSize);
+                  g_pools[g_poolCount].base = static_cast<uint8_t*>(res);
+                  g_pools[g_poolCount].used = 0;
+                  ++g_poolCount;
+                  logx::Info("trampoline pool at %p (0x%zx bytes)", res, kPoolSize);
+                  if (!wantNear || !hintNear || PoolIsNear(g_pools[g_poolCount - 1], hintNear)) return true;
+              }
+              return !wantNear; // wantNear: caller re-checks
+          }
+
+          // NOT thread-safe: hooks are installed from the single init thread.
+          uint8_t* AllocFromPool(size_t n, const void* target, bool mustBeNear) {
+              n = (n + 15) & ~static_cast<size_t>(15);
+              for (int round = 0; round < 2; ++round) {
+                  for (int i = 0; i < g_poolCount; ++i) {
+                      Pool& p = g_pools[i];
+                      if (mustBeNear && !PoolIsNear(p, target)) continue;
+                      if (p.used + n > kPoolSize) continue;
+                      uint8_t* r = p.base + p.used;
+                      p.used += n;
+                      return r;
+                  }
+                  if (round == 0 && !AddPool(target, mustBeNear)) break;
+              }
+              return nullptr;
+          }
+
+          } // namespace
+
+          // ---------------------------------------------------------------------------
+          // Memory
+          // ---------------------------------------------------------------------------
+          bool ProtectMemory(void* addr, size_t len, int prot) {
+              if (!addr || len == 0) return false;
+              const uintptr_t s = AlignDown(reinterpret_cast<uintptr_t>(addr));
+              const uintptr_t e = AlignUp(reinterpret_cast<uintptr_t>(addr) + len);
+              const int rc = Orbis_Mprotect(reinterpret_cast<void*>(s), e - s, prot);
+              if (rc != 0) {
+                  logx::Error("mprotect(%p, 0x%zx, %d) failed rc=0x%08x", reinterpret_cast<void*>(s),
+                              static_cast<size_t>(e - s), prot, static_cast<unsigned>(rc));
+                  return false;
+              }
+              return true;
+          }
+
+          bool QueryProtection(const void* addr, int* outProt) {
+              if (!addr || !outProt) return false;
+              VirtualQueryInfo info;
+              memset(&info, 0, sizeof(info));
+              if (Orbis_VirtualQuery(addr, 0, &info, sizeof(info)) != 0) return false;
+              *outProt = info.protection & oc::kProtRWX;
+              return true;
+          }
+
+          bool SafeWrite(void* dst, const void* src, size_t len, int fallbackProt) {
+              if (!dst || !src || len == 0) return false;
+
+              int prev = fallbackProt;
+              if (!QueryProtection(dst, &prev) || prev == 0) prev = fallbackProt;
+
+              if (!ProtectMemory(dst, len, oc::kProtRWX)) return false;
+              memcpy(dst, src, len);
+              __atomic_thread_fence(__ATOMIC_SEQ_CST); // x86 I-cache is coherent; fence orders the stores
+              return ProtectMemory(dst, len, prev);
+          }
+
+          bool PatchPointer(void** slot, void* newValue, void** oldValue) {
+              if (!slot) return false;
+              if (oldValue) *oldValue = *slot;
+              return SafeWrite(slot, &newValue, sizeof(newValue), oc::kProtRead | oc::kProtWrite);
+          }
+
+          // ---------------------------------------------------------------------------
+          // Modules
+          // ---------------------------------------------------------------------------
+          bool GetModuleInfoByHandle(int handle, ModuleInfo* out) {
+              if (!out) return false;
+              memset(out, 0, sizeof(*out));
+              out->size = sizeof(*out);
+              return Orbis_GetModuleInfo(handle, out) == 0;
+          }
+
+          void* FindExport(const char* moduleNameContains, const char* symbol) {
+              if (!moduleNameContains || !symbol) return nullptr;
+
+              int    handles[256];
+              size_t count = 0;
+              if (Orbis_GetModuleList(handles, 256, &count) != 0) {
+                  logx::Error("sceKernelGetModuleList failed");
+                  return nullptr;
+              }
+              if (count > 256) count = 256;
+
+              for (size_t i = 0; i < count; ++i) {
+                  ModuleInfo mi;
+                  if (!GetModuleInfoByHandle(handles[i], &mi)) continue;
+                  mi.name[sizeof(mi.name) - 1] = '\0';
+                  if (!strstr(mi.name, moduleNameContains)) continue;
+
+                  void* addr = nullptr;
+                  if (Orbis_Dlsym(handles[i], symbol, &addr) == 0 && addr) {
+                      logx::Info("export %s resolved in %s -> %p", symbol, mi.name, addr);
+                      return addr;
+                  }
+              }
+              logx::Error("export %s not found in any module matching \"%s\"", symbol, moduleNameContains);
+              return nullptr;
+          }
+
+          uintptr_t GetEbootBase() {
+              int    handles[256];
+              size_t count = 0;
+              if (Orbis_GetModuleList(handles, 256, &count) != 0 || count == 0) return 0;
+              if (count > 256) count = 256;
+
+              int chosen = handles[0]; // eboot is the first module in load order
+              for (size_t i = 0; i < count; ++i) {
+                  ModuleInfo mi;
+                  if (!GetModuleInfoByHandle(handles[i], &mi)) continue;
+                  mi.name[sizeof(mi.name) - 1] = '\0';
+                  if (strncmp(mi.name, "eboot", 5) == 0) {
+                      chosen = handles[i];
+                      break;
+                  }
+              }
+
+              ModuleInfo mi;
+              if (!GetModuleInfoByHandle(chosen, &mi) || mi.numSegments == 0) return 0;
+              return reinterpret_cast<uintptr_t>(mi.segments[0].base);
+          }
+
+          // ---------------------------------------------------------------------------
+          // Inline hook
+          // ---------------------------------------------------------------------------
+          namespace {
+
+          struct Planned {
+              uint8_t    off;
+              x86::Insn  in;
+          };
+
+          // Walks whole instructions from `t` until at least max(14, requested) bytes are
+          // covered. If control flow ends early (ret / jmp) the remainder must be padding.
+          bool PlanStolen(const uint8_t* t, size_t requested, Planned* plan, size_t* planCount,
+                          size_t* stolen, bool* needNear, const char* name) {
+              const size_t want = requested > hooks::kAbsJmpLen ? requested : hooks::kAbsJmpLen;
+              size_t off = 0, n = 0;
+              bool ended = false;
+              *needNear = false;
+
+              while (off < want) {
+                  if (ended) {
+                      for (size_t i = off; i < want; ++i) {
+                          if (t[i] != 0xCC && t[i] != 0x90) {
+                              logx::Error("hook %s: function is shorter than %zu bytes and is followed by code, not padding", name, want);
+                              return false;
+                          }
+                      }
+                      off = want;
+                      break;
+                  }
+                  x86::Insn in;
+                  if (n >= 32 || !x86::Decode(t + off, &in)) {
+                      logx::Error("hook %s: cannot decode instruction at +%zu (%02X %02X %02X %02X)", name, off,
+                                  t[off], t[off + 1], t[off + 2], t[off + 3]);
+                      return false;
+                  }
+                  if (in.kind == x86::kLoopRel) {
+                      logx::Error("hook %s: loop/jrcxz inside the stolen range at +%zu", name, off);
+                      return false;
+                  }
+                  if (in.ripRel) *needNear = true;
+                  plan[n].off = static_cast<uint8_t>(off);
+                  plan[n].in  = in;
+                  ++n;
+                  off += in.len;
+                  if (x86::EndsFlow(in.kind)) ended = true;
+              }
+
+              if (requested && off != requested) {
+                  logx::Error("hook %s: requested stolen=%zu is not an instruction boundary (nearest is %zu)", name, requested, off);
+                  return false;
+              }
+              if (off > hooks::kMaxStolen) {
+                  logx::Error("hook %s: stolen range %zu exceeds %zu", name, off, hooks::kMaxStolen);
+                  return false;
+              }
+
+              // Branches that land INSIDE the stolen range cannot be relocated.
+              for (size_t i = 0; i < n; ++i) {
+                  const x86::Insn& in = plan[i].in;
+                  if (in.kind != x86::kJmpRel && in.kind != x86::kCallRel && in.kind != x86::kJccRel) continue;
+                  const intptr_t tgt = static_cast<intptr_t>(plan[i].off) + in.len + x86::ReadRel(t + plan[i].off, in);
+                  if (tgt >= 0 && tgt < static_cast<intptr_t>(off)) {
+                      logx::Error("hook %s: branch at +%u targets the stolen range itself", name, plan[i].off);
+                      return false;
+                  }
+              }
+
+              *planCount = n;
+              *stolen    = off;
+              return true;
+          }
+
+          // Emit the trampoline (relocated copy of the stolen instructions + jump back).
+          // Returns the number of bytes written, 0 on failure.
+          size_t EmitTrampoline(uint8_t* dst, const uint8_t* t, const Planned* plan, size_t planCount,
+                                size_t stolen, const char* name) {
+              uint8_t* d = dst;
+              bool ended = false;
+
+              for (size_t i = 0; i < planCount; ++i) {
+                  const x86::Insn& in  = plan[i].in;
+                  const uint8_t*   src = t + plan[i].off;
+                  const uint8_t*   next = src + in.len;
+
+                  switch (in.kind) {
+                      case x86::kJmpRel: {
+                          const uint8_t* tgt = next + x86::ReadRel(src, in);
+                          WriteAbsJmp(d, tgt);
+                          d += hooks::kAbsJmpLen;
+                          break;
+                      }
+                      case x86::kCallRel: {
+                          const uint8_t* tgt = next + x86::ReadRel(src, in);
+                          // call [rip+2] ; jmp +8 ; .quad target
+                          d[0] = 0xFF; d[1] = 0x15; d[2] = 0x02; d[3] = d[4] = d[5] = 0x00;
+                          d[6] = 0xEB; d[7] = 0x08;
+                          memcpy(d + 8, &tgt, sizeof(tgt));
+                          d += 16;
+                          break;
+                      }
+                      case x86::kJccRel: {
+                          const uint8_t* tgt = next + x86::ReadRel(src, in);
+                          // j<!cond> +14 ; jmp [rip+0] ; .quad target
+                          d[0] = static_cast<uint8_t>(0x70 | ((in.cond ^ 1) & 0xF));
+                          d[1] = static_cast<uint8_t>(hooks::kAbsJmpLen);
+                          WriteAbsJmp(d + 2, tgt);
+                          d += 2 + hooks::kAbsJmpLen;
+                          break;
+                      }
+                      default: {
+                          memcpy(d, src, in.len);
+                          if (in.ripRel) {
+                              int32_t disp;
+                              memcpy(&disp, src + in.dispOff, sizeof(disp));
+                              const intptr_t absTarget = reinterpret_cast<intptr_t>(next) + disp;
+                              const intptr_t nd = absTarget - reinterpret_cast<intptr_t>(d + in.len);
+                              if (nd < INT32_MIN || nd > INT32_MAX) {
+                                  logx::Error("hook %s: RIP-relative operand at +%u is out of range from the trampoline", name, plan[i].off);
+                                  return 0;
+                              }
+                              const int32_t nd32 = static_cast<int32_t>(nd);
+                              memcpy(d + in.dispOff, &nd32, sizeof(nd32));
+                          }
+                          d += in.len;
+                          break;
+                      }
+                  }
+                  if (x86::EndsFlow(in.kind)) { ended = true; break; }
+              }
+
+              if (!ended) {
+                  WriteAbsJmp(d, t + stolen);
+                  d += hooks::kAbsJmpLen;
+              }
+              return static_cast<size_t>(d - dst);
+          }
+
+          } // namespace
+
+          bool InstallInlineHook(InlineHook* h, const char* name, void* target, void* detour,
+                                 size_t stolenLen, void** realOut) {
+              if (!h) return false;
+              memset(h, 0, sizeof(*h));
+              h->name = name ? name : "?";
+
+              if (!target || !detour) {
+                  logx::Error("hook %s: null target/detour", h->name);
+                  return false;
+              }
+              if (stolenLen != 0 && (stolenLen < kAbsJmpLen || stolenLen > kMaxStolen)) {
+                  logx::Error("hook %s: stolenLen=%zu invalid (0=auto, or %zu..%zu)", h->name, stolenLen, kAbsJmpLen, kMaxStolen);
+                  return false;
+              }
+
+              int prot = 0;
+              if (QueryProtection(target, &prot) && !(prot & oc::kProtRead)) {
+                  logx::Error("hook %s: target %p not readable (prot=%d)", h->name, target, prot);
+                  return false;
+              }
+
+              // Follow direct jmp thunks so we hook the real function body.
+              const uint8_t* t = static_cast<const uint8_t*>(target);
+              for (int hop = 0; hop < 4; ++hop) {
+                  if (t[0] == 0xE9) {
+                      int32_t rel; memcpy(&rel, t + 1, 4);
+                      t = t + 5 + rel;
+                  } else if (t[0] == 0xEB) {
+                      t = t + 2 + static_cast<int8_t>(t[1]);
+                  } else {
+                      break;
+                  }
+                  logx::Info("hook %s: followed jmp thunk %p -> %p", h->name, target, static_cast<const void*>(t));
+              }
+              if (t[0] == 0xFF && t[1] == 0x25) {
+                  logx::Error("hook %s: target begins with an indirect jmp thunk (FF 25); hook its destination instead", h->name);
+                  return false;
+              }
+              target = const_cast<uint8_t*>(t);
+
+              Planned plan[32];
+              size_t planCount = 0, stolen = 0;
+              bool needNear = false;
+              if (!PlanStolen(t, stolenLen, plan, &planCount, &stolen, &needNear, h->name)) return false;
+              logx::Info("hook %s: stolen=%zu bytes (%s), %zu instruction(s)%s", h->name, stolen,
+                         stolenLen ? "manual" : "auto", planCount, needNear ? ", RIP-relative" : "");
+
+              uint8_t* tramp = AllocFromPool(planCount * 16 + 32, t, needNear);
+              if (!tramp) {
+                  logx::Error("hook %s: no trampoline memory%s", h->name, needNear ? " within +-2GiB of target" : "");
+                  return false;
+              }
+              if (EmitTrampoline(tramp, t, plan, planCount, stolen, h->name) == 0) return false;
+
+              memcpy(h->original, t, stolen);
+
+              // patch = jmp detour + NOP padding
+              memset(h->patch, 0x90, sizeof(h->patch));
+              WriteAbsJmp(h->patch, detour);
+
+              h->target     = target;
+              h->detour     = detour;
+              h->trampoline = tramp;
+              h->stolenLen  = stolen;
+
+              // Publish the original BEFORE the patch goes live.
+              if (realOut) *realOut = tramp;
+              __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+              // NOTE: the patch is not atomic w.r.t. other threads executing the first
+              // bytes of `target`. Install early (loading screen / splash) to shrink the
+              // window, or suspend game threads here if you need a hard guarantee.
+              if (!SafeWrite(target, h->patch, stolen)) {
+                  if (realOut) *realOut = nullptr;
+                  logx::Error("hook %s: failed to patch %p", h->name, target);
+                  return false;
+              }
+
+              h->installed = true;
+              logx::Info("hook %s installed: target=%p detour=%p tramp=%p stolen=%zu", h->name, target, detour,
+                         static_cast<void*>(tramp), stolen);
+              return true;
+          }
+
+          bool RemoveInlineHook(InlineHook* h) {
+              if (!h || !h->installed) return true;
+
+              if (memcmp(h->target, h->patch, kAbsJmpLen) != 0) {
+                  logx::Error("hook %s: target modified by someone else; refusing to restore", h->name);
+                  h->installed = false;
+                  return false;
+              }
+              if (!SafeWrite(h->target, h->original, h->stolenLen)) {
+                  logx::Error("hook %s: failed to restore original bytes", h->name);
+                  return false;
+              }
+              h->installed = false;
+              logx::Info("hook %s removed", h->name);
+              return true;
+          }
+
+          } // namespace hooks
+          __ACML_EOF__
+
+          cat > work/hooks.h <<'__ACML_EOF__'
+          // hooks.h - x86_64 inline detour engine + memory-protection helpers for Orbis.
+          #pragma once
+
+          #include "orbis_compat.h"
+
+          namespace hooks {
+
+          constexpr size_t kPageSize  = 0x4000; // Orbis page size is 16 KiB
+          constexpr size_t kMaxStolen = 32;     // max prologue bytes we can relocate
+          constexpr size_t kAbsJmpLen = 14;     // FF 25 00000000 <imm64>
+
+          struct InlineHook {
+              const char* name;
+              void*       target;                 // hooked function address
+              void*       detour;                 // our replacement
+              void*       trampoline;             // call this to reach the ORIGINAL function
+              uint8_t     original[kMaxStolen];   // bytes we overwrote
+              uint8_t     patch[kMaxStolen];      // bytes we wrote (used to verify on removal)
+              size_t      stolenLen;
+              bool        installed;
+          };
+
+          // Layout of Sony's SceKernelModuleInfo.
+          struct ModuleSegment {
+              void*    base;
+              uint32_t size;
+              int32_t  prot;
+          };
+          struct ModuleInfo {
+              size_t        size;
+              char          name[256];
+              ModuleSegment segments[4];
+              uint32_t      numSegments;
+              uint8_t       fingerprint[20];
+          };
+
+          // ---- Memory helpers --------------------------------------------------------
+          bool ProtectMemory(void* addr, size_t len, int prot);
+          bool QueryProtection(const void* addr, int* outProt);
+
+          // mprotect(RWX) -> memcpy -> restore previous protection (fallbackProt if the
+          // previous protection cannot be queried).
+          bool SafeWrite(void* dst, const void* src, size_t len, int fallbackProt = oc::kProtRead | oc::kProtExec);
+
+          // Overwrite one pointer-sized slot (import/GOT/vtable entry). Returns the old value.
+          bool PatchPointer(void** slot, void* newValue, void** oldValue);
+
+          // ---- Module helpers --------------------------------------------------------
+          bool       GetModuleInfoByHandle(int handle, ModuleInfo* out);
+          void*      FindExport(const char* moduleNameContains, const char* symbol);
+          uintptr_t  GetEbootBase();   // 0 on failure
+
+          // ---- Inline detour ---------------------------------------------------------
+          // stolenLen: 0 = AUTO (recommended): the engine decodes the prologue itself,
+          //            picks whole instructions totalling >= 14 bytes, follows jmp thunks and
+          //            relocates RIP-relative operands and relative call/jmp/jcc.
+          //            Non-zero = force that length (must be an instruction boundary, 14..32).
+          // realOut:   (optional) receives the trampoline pointer BEFORE the target is
+          //            patched, so a detour can never observe a null "original".
+          bool InstallInlineHook(InlineHook* hook, const char* name, void* target, void* detour,
+                                 size_t stolenLen, void** realOut);
+
+          // Restores original bytes (only if our jump is still in place).
+          // The trampoline pool is intentionally never freed, because other threads may
+          // still be executing inside it.
+          bool RemoveInlineHook(InlineHook* hook);
+
+          } // namespace hooks
+          __ACML_EOF__
+
+          cat > work/x86_len.h <<'__ACML_EOF__'
+          // x86_len.h - minimal x86-64 instruction length decoder (no dependencies).
+          //
+          // Enough to walk function prologues: legacy/REX prefixes, 1-byte, 0F, 0F38,
+          // 0F3A and VEX encodings. Used to pick "whole instruction" boundaries and to
+          // find RIP-relative operands / relative branches that must be relocated.
+          // Returns false for anything it does not understand (caller must then bail out
+          // instead of guessing).
+          #pragma once
+
+          #include <stddef.h>
+          #include <stdint.h>
+
+          namespace x86 {
+
+          enum Kind : uint8_t {
+              kNormal = 0,
+              kJmpRel,    // jmp rel8/rel32            (ends control flow)
+              kCallRel,   // call rel32
+              kJccRel,    // jcc rel8/rel32
+              kLoopRel,   // loop/jrcxz (rel8, not relocatable)
+              kRet,       // ret                       (ends control flow)
+              kJmpInd,    // jmp r/m                   (ends control flow)
+              kStop,      // ud2 / int3 / hlt          (ends control flow)
+          };
+
+          struct Insn {
+              uint8_t len;
+              Kind    kind;
+              uint8_t cond;      // kJccRel: condition nibble (0..15)
+              bool    ripRel;    // memory operand is [rip+disp32]
+              uint8_t dispOff;   // offset of that disp32 inside the instruction
+              uint8_t relOff;    // kJmpRel/kCallRel/kJccRel: offset of rel field
+              uint8_t relSize;   // 1 or 4
+          };
+
+          inline bool Decode(const uint8_t* code, Insn* out) {
+              *out = Insn{};
+              const uint8_t* p = code;
+              bool opsz = false, addr32 = false;
+
+              // --- prefixes ---
+              for (;;) {
+                  const uint8_t b = *p;
+                  if (b == 0x66) { opsz = true; }
+                  else if (b == 0x67) { addr32 = true; }
+                  else if (b == 0xF0 || b == 0xF2 || b == 0xF3 || b == 0x2E || b == 0x36 ||
+                           b == 0x3E || b == 0x26 || b == 0x64 || b == 0x65) { /* ignored */ }
+                  else break;
+                  ++p;
+                  if (p - code > 4) return false;
+              }
+              bool rexw = false;
+              if ((*p & 0xF0) == 0x40) { rexw = (*p & 8) != 0; ++p; }
+
+              const int immz = opsz ? 2 : 4;
+              bool    modrm  = false;
+              int     imm    = 0;
+              Kind    kind   = kNormal;
+              uint8_t cond   = 0;
+              int     relSz  = 0;
+              uint8_t relOff = 0;
+              uint8_t op     = *p++;
+              uint8_t grpOp  = op;      // opcode used for F6/F7 group handling
+
+              if (op == 0x0F) {
+                  const uint8_t op2 = *p++;
+                  grpOp = 0;
+                  if (op2 == 0x38) { ++p; modrm = true; }
+                  else if (op2 == 0x3A) { ++p; modrm = true; imm = 1; }
+                  else if (op2 >= 0x80 && op2 <= 0x8F) { kind = kJccRel; cond = op2 & 0xF; relSz = 4; relOff = static_cast<uint8_t>(p - code); imm = 4; }
+                  else if (op2 == 0x05 || op2 == 0x06 || op2 == 0x07 || op2 == 0x08 || op2 == 0x09 ||
+                           op2 == 0x0E || op2 == 0x30 || op2 == 0x31 || op2 == 0x32 || op2 == 0x33 ||
+                           op2 == 0x34 || op2 == 0x35 || op2 == 0x37 || op2 == 0x77 || op2 == 0xA0 ||
+                           op2 == 0xA1 || op2 == 0xA2 || op2 == 0xA8 || op2 == 0xA9 ||
+                           (op2 >= 0xC8 && op2 <= 0xCF)) {
+                      /* no operands */
+                  }
+                  else if (op2 == 0x0B) { kind = kStop; }
+                  else {
+                      modrm = true;
+                      if (op2 == 0x70 || op2 == 0x71 || op2 == 0x72 || op2 == 0x73 || op2 == 0xA4 ||
+                          op2 == 0xAC || op2 == 0xBA || op2 == 0xC2 || op2 == 0xC4 || op2 == 0xC5 ||
+                          op2 == 0xC6 || op2 == 0x0F)
+                          imm = 1;
+                  }
+              } else if (op == 0xC4 || op == 0xC5) {                 // VEX
+                  int map = 1;
+                  if (op == 0xC4) { map = *p & 0x1F; p += 2; } else { p += 1; }
+                  const uint8_t vop = *p++;
+                  modrm = (vop != 0x77) || map != 1;
+                  if (map == 3) imm = 1;
+                  else if (map == 1 && (vop == 0x70 || vop == 0x71 || vop == 0x72 || vop == 0x73 ||
+                                        vop == 0xC2 || vop == 0xC4 || vop == 0xC5 || vop == 0xC6)) imm = 1;
+                  if (map < 1 || map > 3) return false;
+                  grpOp = 0;
+              } else if (op < 0x40) {
+                  const uint8_t lo = op & 7;
+                  if (lo < 4) modrm = true;
+                  else if (lo == 4) imm = 1;
+                  else if (lo == 5) imm = immz;
+                  else return false;                                  // push/pop seg, daa... invalid in 64-bit
+              } else if (op >= 0x50 && op <= 0x5F) {
+              } else if (op == 0x63) { modrm = true;
+              } else if (op == 0x68) { imm = immz;
+              } else if (op == 0x69) { modrm = true; imm = immz;
+              } else if (op == 0x6A) { imm = 1;
+              } else if (op == 0x6B) { modrm = true; imm = 1;
+              } else if (op >= 0x6C && op <= 0x6F) {
+              } else if (op >= 0x70 && op <= 0x7F) { kind = kJccRel; cond = op & 0xF; relSz = 1; relOff = static_cast<uint8_t>(p - code); imm = 1;
+              } else if (op == 0x80 || op == 0x83) { modrm = true; imm = 1;
+              } else if (op == 0x81) { modrm = true; imm = immz;
+              } else if (op >= 0x84 && op <= 0x8F) { modrm = true;
+              } else if (op >= 0x90 && op <= 0x99) {
+              } else if (op == 0x9B || op == 0x9C || op == 0x9D || op == 0x9E || op == 0x9F) {
+              } else if (op >= 0xA0 && op <= 0xA3) { imm = addr32 ? 4 : 8;
+              } else if (op >= 0xA4 && op <= 0xA7) {
+              } else if (op == 0xA8) { imm = 1;
+              } else if (op == 0xA9) { imm = immz;
+              } else if (op >= 0xAA && op <= 0xAF) {
+              } else if (op >= 0xB0 && op <= 0xB7) { imm = 1;
+              } else if (op >= 0xB8 && op <= 0xBF) { imm = rexw ? 8 : immz;
+              } else if (op == 0xC0 || op == 0xC1) { modrm = true; imm = 1;
+              } else if (op == 0xC2) { imm = 2; kind = kRet;
+              } else if (op == 0xC3) { kind = kRet;
+              } else if (op == 0xC6) { modrm = true; imm = 1;
+              } else if (op == 0xC7) { modrm = true; imm = immz;
+              } else if (op == 0xC8) { imm = 3;
+              } else if (op == 0xC9) {
+              } else if (op == 0xCA) { imm = 2; kind = kRet;
+              } else if (op == 0xCB) { kind = kRet;
+              } else if (op == 0xCC) { kind = kStop;
+              } else if (op == 0xCD) { imm = 1;
+              } else if (op == 0xCF) { kind = kRet;
+              } else if (op >= 0xD0 && op <= 0xD3) { modrm = true;
+              } else if (op == 0xD7) {
+              } else if (op >= 0xD8 && op <= 0xDF) { modrm = true;
+              } else if (op >= 0xE0 && op <= 0xE3) { kind = kLoopRel; relSz = 1; relOff = static_cast<uint8_t>(p - code); imm = 1;
+              } else if (op == 0xE4 || op == 0xE5 || op == 0xE6 || op == 0xE7) { imm = 1;
+              } else if (op == 0xE8) { kind = kCallRel; relSz = 4; relOff = static_cast<uint8_t>(p - code); imm = 4;
+              } else if (op == 0xE9) { kind = kJmpRel;  relSz = 4; relOff = static_cast<uint8_t>(p - code); imm = 4;
+              } else if (op == 0xEB) { kind = kJmpRel;  relSz = 1; relOff = static_cast<uint8_t>(p - code); imm = 1;
+              } else if (op >= 0xEC && op <= 0xEF) {
+              } else if (op == 0xF1 || op == 0xF5 || (op >= 0xF8 && op <= 0xFD)) {
+              } else if (op == 0xF4) { kind = kStop;
+              } else if (op == 0xF6 || op == 0xF7 || op == 0xFE || op == 0xFF) { modrm = true;
+              } else {
+                  return false;                                       // 0x27.. invalid, 0x62 EVEX, 0x9A, 0xC4.. handled above
+              }
+
+              uint8_t modrmByte = 0;
+              if (modrm) {
+                  modrmByte = *p++;
+                  const uint8_t mod = modrmByte >> 6;
+                  const uint8_t rm  = modrmByte & 7;
+                  if (mod != 3) {
+                      uint8_t sibBase = 0;
+                      if (rm == 4) sibBase = *p++ & 7;
+                      if (mod == 0 && rm == 5) {
+                          out->ripRel  = true;
+                          out->dispOff = static_cast<uint8_t>(p - code);
+                          p += 4;
+                      } else if (mod == 0 && rm == 4 && sibBase == 5) {
+                          p += 4;
+                      } else if (mod == 1) {
+                          p += 1;
+                      } else if (mod == 2) {
+                          p += 4;
+                      }
+                  }
+                  const uint8_t reg = (modrmByte >> 3) & 7;
+                  if (grpOp == 0xF6 && reg < 2) imm = 1;
+                  if (grpOp == 0xF7 && reg < 2) imm = immz;
+                  if (grpOp == 0xFF && (reg == 4 || reg == 5)) kind = kJmpInd;
+              }
+              p += imm;
+
+              const ptrdiff_t len = p - code;
+              if (len <= 0 || len > 15) return false;
+              out->len     = static_cast<uint8_t>(len);
+              out->kind    = kind;
+              out->cond    = cond;
+              out->relOff  = relOff;
+              out->relSize = static_cast<uint8_t>(relSz);
+              return true;
+          }
+
+          inline bool EndsFlow(Kind k) {
+              return k == kJmpRel || k == kRet || k == kJmpInd || k == kStop;
+          }
+
+          inline int32_t ReadRel(const uint8_t* insn, const Insn& in) {
+              if (in.relSize == 1) return static_cast<int8_t>(insn[in.relOff]);
+              int32_t v;
+              __builtin_memcpy(&v, insn + in.relOff, 4);
+              return v;
+          }
+
+          } // namespace x86
+          __ACML_EOF__
+
+          cat > work/logger.h <<'__ACML_EOF__'
+          // logger.h - tiny header-only file logger.
+          //
+          // - Opens/appends/closes per line, so the log survives a hard crash (CE-xxxxx).
+          // - Spinlock protected (no libc++ threading dependency).
+          // - Uses a swappable open() function so that, once libkernel's sceKernelOpen
+          //   is hooked, the logger calls the ORIGINAL (trampoline) and can never
+          //   re-enter our own detour.
+          #pragma once
+
+          #include "orbis_compat.h"
+          #include <stdarg.h>
+          #include <stdio.h>
+          #include <string.h>
+
+          namespace logx {
+
+          using OpenFn = int (*)(const char*, int, int);
+
+          inline constexpr size_t   kPathCap     = 256;
+          inline constexpr uint64_t kMaxLogBytes = 8ull * 1024 * 1024; // stop writing past 8 MiB
+
+          struct State {
+              char     path[kPathCap];
+              bool     enabled;
+              int      lock;
+              uint64_t written;
+              OpenFn   open;
+          };
+
+          inline State g_state = {{0}, false, 0, 0, &Orbis_Open};
+
+          inline void Configure(const char* path, bool enabled) {
+              if (path) {
+                  strncpy(g_state.path, path, kPathCap - 1);
+                  g_state.path[kPathCap - 1] = '\0';
+              }
+              g_state.enabled = enabled;
+          }
+
+          inline void SetEnabled(bool enabled) { g_state.enabled = enabled; }
+          inline bool Enabled() { return g_state.enabled; }
+
+          // Call with the trampoline to the original sceKernelOpen once it exists.
+          inline void SetOpenFunction(OpenFn fn) { g_state.open = fn ? fn : &Orbis_Open; }
+
+          inline void VWrite(const char* tag, const char* fmt, va_list ap) {
+              if (!g_state.enabled || g_state.path[0] == '\0' || !fmt) return;
+              if (g_state.written >= kMaxLogBytes) return;
+
+              char line[768];
+              const uint64_t us = Orbis_GetProcessTime();
+              int n = snprintf(line, sizeof(line), "[%6llu.%03llu] [%s] ",
+                               (unsigned long long)(us / 1000000ull),
+                               (unsigned long long)((us / 1000ull) % 1000ull), tag);
+              if (n < 0) return;
+              if (static_cast<size_t>(n) >= sizeof(line) - 2) n = sizeof(line) - 3;
+
+              int m = vsnprintf(line + n, sizeof(line) - n - 1, fmt, ap);
+              if (m < 0) return;
+              size_t len = static_cast<size_t>(n) + static_cast<size_t>(m);
+              if (len > sizeof(line) - 2) len = sizeof(line) - 2;
+              line[len++] = '\n';
+
+              while (__atomic_exchange_n(&g_state.lock, 1, __ATOMIC_ACQUIRE)) Orbis_Usleep(50);
+
+              const int fd = g_state.open(g_state.path,
+                                          oc::kOpenWrOnly | oc::kOpenCreat | oc::kOpenAppend, 0666);
+              if (fd >= 0) {
+                  const intptr_t w = Orbis_Write(fd, line, len);
+                  if (w > 0) g_state.written += static_cast<uint64_t>(w);
+                  Orbis_Close(fd);
+              }
+
+              __atomic_store_n(&g_state.lock, 0, __ATOMIC_RELEASE);
+          }
+
+          inline void Info(const char* fmt, ...)  __attribute__((format(printf, 1, 2)));
+          inline void Error(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+
+          inline void Info(const char* fmt, ...)  { va_list ap; va_start(ap, fmt); VWrite("INFO", fmt, ap); va_end(ap); }
+          inline void Error(const char* fmt, ...) { va_list ap; va_start(ap, fmt); VWrite("ERR ", fmt, ap); va_end(ap); }
+
+          } // namespace logx
+          __ACML_EOF__
+
+          cat > work/ini_parser.h <<'__ACML_EOF__'
+          // ini_parser.h - lightweight, allocation-light, header-only INI reader.
+          //
+          // Supports: [sections], key=value, ';' and '#' comment lines, optional
+          // "quoted values", CRLF/LF, case-insensitive lookup.
+          // Keys outside any [section] are "global" and are queried with section "".
+          #pragma once
+
+          #include "orbis_compat.h"
+          #include <stdlib.h>
+          #include <string.h>
+
+          namespace ini {
+
+          inline constexpr size_t kMaxEntries  = 48;
+          inline constexpr size_t kNameLen     = 48;
+          inline constexpr size_t kValueLen    = 256;
+          inline constexpr size_t kLineLen     = 384;
+          inline constexpr size_t kMaxFileSize = 16 * 1024;
+
+          class IniFile {
+          public:
+              // Returns false if the file cannot be opened/read.
+              bool LoadFromFile(const char* path) {
+                  count_ = 0;
+                  if (!path) return false;
+
+                  const int fd = Orbis_Open(path, oc::kOpenRdOnly, 0);
+                  if (fd < 0) return false;
+
+                  char* buf = static_cast<char*>(malloc(kMaxFileSize + 1));
+                  if (!buf) {
+                      Orbis_Close(fd);
+                      return false;
+                  }
+
+                  size_t total = 0;
+                  while (total < kMaxFileSize) {
+                      const intptr_t n = Orbis_Read(fd, buf + total, kMaxFileSize - total);
+                      if (n <= 0) break;
+                      total += static_cast<size_t>(n);
+                  }
+                  Orbis_Close(fd);
+                  buf[total] = '\0';
+
+                  const bool ok = LoadFromString(buf, total);
+                  free(buf);
+                  return ok;
+              }
+
+              bool LoadFromString(const char* text, size_t len) {
+                  if (!text) return false;
+                  count_ = 0;
+                  section_[0] = '\0';
+
+                  size_t i = 0;
+                  while (i < len) {
+                      const size_t start = i;
+                      while (i < len && text[i] != '\n') ++i;
+                      size_t lineLen = i - start;
+                      if (i < len) ++i; // consume '\n'
+
+                      char line[kLineLen];
+                      if (lineLen >= sizeof(line)) lineLen = sizeof(line) - 1;
+                      memcpy(line, text + start, lineLen);
+                      line[lineLen] = '\0';
+                      ParseLine(line);
+                  }
+                  return true;
+              }
+
+              const char* GetString(const char* section, const char* key, const char* def) const {
+                  const Entry* e = Find(section, key);
+                  return e ? e->value : def;
+              }
+
+              long GetInt(const char* section, const char* key, long def) const {
+                  const Entry* e = Find(section, key);
+                  if (!e || e->value[0] == '\0') return def;
+                  char* end = nullptr;
+                  const long v = strtol(e->value, &end, 0); // base 0: accepts 123 and 0x7B
+                  return (end && end != e->value) ? v : def;
+              }
+
+              bool GetBool(const char* section, const char* key, bool def) const {
+                  const Entry* e = Find(section, key);
+                  if (!e) return def;
+                  if (IEq(e->value, "1") || IEq(e->value, "true") || IEq(e->value, "yes") || IEq(e->value, "on"))
+                      return true;
+                  if (IEq(e->value, "0") || IEq(e->value, "false") || IEq(e->value, "no") || IEq(e->value, "off"))
+                      return false;
+                  return def;
+              }
+
+              size_t Count() const { return count_; }
+
+          private:
+              struct Entry {
+                  char section[kNameLen];
+                  char key[kNameLen];
+                  char value[kValueLen];
+              };
+
+              Entry  entries_[kMaxEntries];
+              size_t count_ = 0;
+              char   section_[kNameLen] = {0};
+
+              static bool IsSpace(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
+
+              static char Lower(char c) { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; }
+
+              static bool IEq(const char* a, const char* b) {
+                  if (!a || !b) return false;
+                  while (*a && *b) {
+                      if (Lower(*a) != Lower(*b)) return false;
+                      ++a;
+                      ++b;
+                  }
+                  return *a == *b;
+              }
+
+              static char* Trim(char* s) {
+                  while (*s && IsSpace(*s)) ++s;
+                  size_t n = strlen(s);
+                  while (n > 0 && IsSpace(s[n - 1])) s[--n] = '\0';
+                  return s;
+              }
+
+              static void Copy(char* dst, size_t cap, const char* src) {
+                  strncpy(dst, src, cap - 1);
+                  dst[cap - 1] = '\0';
+              }
+
+              void ParseLine(char* raw) {
+                  char* line = Trim(raw);
+                  if (*line == '\0' || *line == ';' || *line == '#') return;
+
+                  if (*line == '[') {
+                      char* close = strchr(line, ']');
+                      if (!close) return;
+                      *close = '\0';
+                      Copy(section_, sizeof(section_), Trim(line + 1));
+                      return;
+                  }
+
+                  char* eq = strchr(line, '=');
+                  if (!eq) return;
+                  *eq = '\0';
+                  char* key = Trim(line);
+                  char* val = Trim(eq + 1);
+                  if (*key == '\0') return;
+
+                  const size_t vl = strlen(val);
+                  if (vl >= 2 && ((val[0] == '"' && val[vl - 1] == '"') || (val[0] == '\'' && val[vl - 1] == '\''))) {
+                      val[vl - 1] = '\0';
+                      ++val;
+                  }
+                  Set(section_, key, val);
+              }
+
+              void Set(const char* section, const char* key, const char* value) {
+                  for (size_t i = 0; i < count_; ++i) {
+                      if (IEq(entries_[i].section, section) && IEq(entries_[i].key, key)) {
+                          Copy(entries_[i].value, sizeof(entries_[i].value), value);
+                          return;
+                      }
+                  }
+                  if (count_ >= kMaxEntries) return; // silently ignore overflow
+                  Entry& e = entries_[count_++];
+                  Copy(e.section, sizeof(e.section), section);
+                  Copy(e.key, sizeof(e.key), key);
+                  Copy(e.value, sizeof(e.value), value);
+              }
+
+              const Entry* Find(const char* section, const char* key) const {
+                  if (!key) return nullptr;
+                  if (!section) section = "";
+                  for (size_t i = 0; i < count_; ++i) {
+                      if (IEq(entries_[i].section, section) && IEq(entries_[i].key, key)) return &entries_[i];
+                  }
+                  return nullptr;
+              }
+          };
+
+          } // namespace ini
+          __ACML_EOF__
+
+          cat > work/orbis_compat.h <<'__ACML_EOF__'
+          // orbis_compat.h
+          // Minimal, self-contained libkernel bindings + constants.
+          //
+          // Why: struct/typedef names differ between OpenOrbis revisions
+          // (SceKernelStat vs OrbisKernelStat, etc). Binding the exports directly by
+          // symbol name via __asm__ labels avoids header drift. The symbols are resolved
+          // by the toolchain's libkernel stub (-lkernel) at link time.
+          #pragma once
+
+          #include <stddef.h>
+          #include <stdint.h>
+          #include <string.h>
+
+          #define PLUGIN_PUBLIC __attribute__((visibility("default")))
+
+          extern "C" {
+          // Return convention: >= 0 success, negative = SCE error (0x8002xxxx = errno).
+          int      Orbis_Open(const char* path, int flags, int mode)                  __asm__("sceKernelOpen");
+          int      Orbis_Close(int fd)                                                __asm__("sceKernelClose");
+          intptr_t Orbis_Read(int fd, void* buf, size_t len)                          __asm__("sceKernelRead");
+          intptr_t Orbis_Write(int fd, const void* buf, size_t len)                   __asm__("sceKernelWrite");
+          int      Orbis_Stat(const char* path, void* statBuf)                        __asm__("sceKernelStat");
+          int      Orbis_Mkdir(const char* path, int mode)                            __asm__("sceKernelMkdir");
+          int      Orbis_Mprotect(void* addr, size_t len, int prot)                   __asm__("sceKernelMprotect");
+          int      Orbis_Mmap(void* addr, size_t len, int prot, int flags, int fd,
+                              int64_t offset, void** result)                          __asm__("sceKernelMmap");
+          int      Orbis_VirtualQuery(const void* addr, int flags, void* info,
+                                      size_t infoSize)                                __asm__("sceKernelVirtualQuery");
+          int      Orbis_Dlsym(int moduleHandle, const char* name, void** out)        __asm__("sceKernelDlsym");
+          int      Orbis_GetModuleList(int* handles, size_t maxCount, size_t* count)  __asm__("sceKernelGetModuleList");
+          int      Orbis_GetModuleInfo(int handle, void* info)                        __asm__("sceKernelGetModuleInfo");
+          int      Orbis_Usleep(unsigned int microseconds)                            __asm__("sceKernelUsleep");
+          uint64_t Orbis_GetProcessTime(void)                                         __asm__("sceKernelGetProcessTime");
+          int      Orbis_PthreadCreate(void** thread, const void* attr,
+                                       void* (*entry)(void*), void* arg,
+                                       const char* name)                              __asm__("scePthreadCreate");
+          int      Orbis_PthreadDetach(void* thread)                                  __asm__("scePthreadDetach");
+          }
+
+          namespace oc {
+
+          // FreeBSD open() flags (Orbis OS is FreeBSD 9-based)
+          constexpr int kOpenAccMode = 0x0003;
+          constexpr int kOpenRdOnly  = 0x0000;
+          constexpr int kOpenWrOnly  = 0x0001;
+          constexpr int kOpenRdWr    = 0x0002;
+          constexpr int kOpenAppend  = 0x0008;
+          constexpr int kOpenCreat   = 0x0200;
+          constexpr int kOpenTrunc   = 0x0400;
+
+          // Memory protection / mapping
+          constexpr int kProtRead  = 0x1;
+          constexpr int kProtWrite = 0x2;
+          constexpr int kProtExec  = 0x4;
+          constexpr int kProtRWX   = kProtRead | kProtWrite | kProtExec;
+          constexpr int kMapPrivate = 0x0002;
+          constexpr int kMapAnon    = 0x1000;
+
+          // st_mode bits
+          constexpr uint16_t kModeFmt = 0xF000;
+          constexpr uint16_t kModeReg = 0x8000;
+          constexpr uint16_t kModeDir = 0x4000;
+
+          // SCE_KERNEL_ERROR_EINVAL
+          constexpr int kErrInval = static_cast<int>(0x80020016u);
+
+          // Opaque stat buffer. Orbis `struct stat` is 0x78 bytes; st_mode lives at +8
+          // (u32 st_dev, u32 st_ino, u16 st_mode, ...). Only st_mode is needed here.
+          struct StatBuf {
+              alignas(8) uint8_t raw[0x80];
+              StatBuf() { memset(raw, 0, sizeof(raw)); }
+              uint16_t Mode() const {
+                  uint16_t m = 0;
+                  memcpy(&m, raw + 8, sizeof(m));
+                  return m;
+              }
+              bool IsRegular() const { return (Mode() & kModeFmt) == kModeReg; }
+              bool IsDir() const { return (Mode() & kModeFmt) == kModeDir; }
+          };
+
+          } // namespace oc
+          __ACML_EOF__
+
+          cat > work/Makefile <<'__ACML_EOF__'
+          # Makefile - ZokiiCorsa - Assetto Corsa mod loader (GoldHEN PRX), OpenOrbis PS4 Toolchain
+          #
+          # Usage:
+          #   export OO_PS4_TOOLCHAIN=/path/to/OpenOrbis/PS4Toolchain
+          #   make                      # -> build/ZokiiCorsa.prx
+          #   make deploy PS4_IP=192.168.1.50
+          #   make clean
+          #
+          # Linking note: OpenOrbis links libraries with ld.lld in PIE mode against its
+          # link.x script (LD_MODE=-pie). If your toolchain revision expects -shared:
+          #   make LD_MODE=-shared
+
+          ifndef OO_PS4_TOOLCHAIN
+          $(error OO_PS4_TOOLCHAIN is not set)
+          endif
+
+          TOOLCHAIN := $(OO_PS4_TOOLCHAIN)
+          NAME      := ZokiiCorsa
+          TARGET    := build/$(NAME).prx
+          ELF       := build/$(NAME).elf
+          OELF      := build/$(NAME).oelf
+
+          # NOTE: make predefines CXX=g++ and LD=ld, so "?=" would never apply. Override
+          # the built-in defaults explicitly (command-line CXX=/LD= still wins).
+          ifeq ($(origin CXX),default)
+          CXX := clang++
+          endif
+          ifeq ($(origin LD),default)
+          LD := ld.lld
+          endif
+          LD_MODE   ?= -pie
+          LD_EXTRA  ?=
+          CRTLIB    ?= $(TOOLCHAIN)/lib/crtlib.o
+
+          SRCS      := main.cpp hooks.cpp
+          OBJS      := $(SRCS:%.cpp=build/%.o)
+          DEPS      := $(OBJS:.o=.d)
+
+          CXXFLAGS  := --target=x86_64-pc-freebsd12-elf \
+                       -std=c++17 -O2 -Wall -Wextra \
+                       -fPIC -funwind-tables -fno-exceptions -fno-rtti \
+                       -ffunction-sections -fdata-sections \
+                       -fvisibility=hidden \
+                       -isysroot $(TOOLCHAIN) -isystem $(TOOLCHAIN)/include \
+                       -MMD -MP
+
+          LDFLAGS   := -m elf_x86_64 $(LD_MODE) \
+                       --script $(TOOLCHAIN)/link.x --eh-frame-hdr --gc-sections \
+                       -u module_start -u module_stop -u plugin_init -u plugin_stop \
+                       -u g_pluginName -u g_pluginDesc -u g_pluginAuth -u g_pluginVersion \
+                       -L$(TOOLCHAIN)/lib \
+                       -lc -lkernel $(LD_EXTRA) \
+                       $(CRTLIB)
+
+          FSELF     := $(TOOLCHAIN)/bin/linux/create-fself
+          PAID      := 0x3800000000000011
+
+          PS4_IP    ?= 192.168.1.50
+          FTP_PORT  ?= 2121
+
+          .PHONY: all clean deploy
+
+          all: $(TARGET)
+
+          build:
+          	@mkdir -p build
+
+          build/%.o: %.cpp | build
+          	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+          $(ELF): $(OBJS)
+          	$(LD) $(OBJS) -o $@ $(LDFLAGS)
+
+          $(TARGET): $(ELF)
+          	$(FSELF) -in=$(ELF) -out=$(OELF) --lib=$(TARGET) --paid $(PAID)
+          	@echo "Built $(TARGET)"
+
+          deploy: $(TARGET)
+          	curl -T $(TARGET) ftp://$(PS4_IP):$(FTP_PORT)/data/GoldHEN/plugins/
+          	curl -T config.ini ftp://$(PS4_IP):$(FTP_PORT)/data/GoldHEN/plugins/ZokiiCorsa/ --ftp-create-dirs
+
+          clean:
+          	rm -rf build
+
+          -include $(DEPS)
+          __ACML_EOF__
+
+          cat > work/config.ini <<'__ACML_EOF__'
+          ; Place at /data/GoldHEN/plugins/ZokiiCorsa/config.ini
+          EnableModRedirection=1
+          EnableDebugLogging=1
+          CustomModPath=/data/GoldHEN/plugins/ZokiiCorsa/
+
+          ; Optional
+          ; LogPassthrough=0     ; 1 = log every watched path that was NOT redirected (noisy)
+          ; HookDelayMs=0        ; wait before installing hooks
+
+          ; Prologue bytes per hooked export. 0 (default) = AUTO-DETECT, nothing to fill in.
+          ; Only change if the log shows a hook failing: N = force N bytes, -1 = disable that hook.
+          ; Stolen_sceKernelOpen=0
+          ; Stolen_open=0
+          ; Stolen_sceKernelStat=0
+          ; Stolen_stat=0
+          __ACML_EOF__
+
+          ls -la work
+
+      - name: Download OpenOrbis PS4 Toolchain
+        run: |
+          set -euo pipefail
+          repo="OpenOrbis/OpenOrbis-PS4-Toolchain"
+          mkdir -p "$RUNNER_TEMP/oo"
+          cd "$RUNNER_TEMP/oo"
+
+          jqsel='[.assets[] | select(.name|test("\\.(tar\\.gz|tgz|zip)$";"i"))]
+                 | (map(select(.name|test("linux";"i")))[0] // map(select(.name|test("toolchain";"i")))[0] // .[0])
+                 | .name // empty'
+
+          tag=""; asset=""
+          for t in $(gh api "repos/$repo/releases?per_page=15" --jq '.[].tag_name'); do
+            a=$(gh api "repos/$repo/releases/tags/$t" --jq "$jqsel" || true)
+            if [ -n "$a" ]; then tag="$t"; asset="$a"; break; fi
+          done
+          if [ -z "$asset" ]; then
+            echo "::error::No toolchain archive found in $repo releases"
+            exit 1
+          fi
+          echo "Using release $tag, asset $asset"
+          gh release download "$tag" -R "$repo" -p "$asset"
+
+          case "$asset" in
+            *.zip)           unzip -q "$asset" ;;
+            *.tar.gz|*.tgz)  tar -xzf "$asset" ;;
+          esac
+
+          linkx=$(find . -name link.x -print -quit)
+          if [ -z "$linkx" ]; then
+            echo "::error::link.x not found inside the toolchain archive"
+            find . -maxdepth 3 | sed -n '1,80p'
+            exit 1
+          fi
+          root=$(cd "$(dirname "$linkx")" && pwd)
+          echo "OO_PS4_TOOLCHAIN=$root" >> "$GITHUB_ENV"
+
+          chmod +x "$root"/bin/linux/* 2>/dev/null || true
+          test -x "$root/bin/linux/create-fself" || { echo "::error::create-fself missing"; ls -R "$root/bin" | sed -n '1,50p'; exit 1; }
+          test -f "$root/lib/crtlib.o"           || { echo "::error::lib/crtlib.o missing"; ls "$root/lib" | sed -n '1,50p'; exit 1; }
+          echo "Toolchain root: $root"
+
+      - name: Build PRX
+        working-directory: work
+        run: |
+          set -euo pipefail
+          echo "CXX=$CXX LD=$LD"
+          ls -1 "$OO_PS4_TOOLCHAIN/lib" | grep -E '^(libc|libkernel|crt|libSce(Libc|Kernel))' || true
+
+          # crtlib.o بيعرّف module_start/module_stop بنفسه (تعارض مع كودنا).
+          # منعيد تسميتهم لـ crt_module_start/stop، وكودنا بيناديهم بعد ما يملك نقاط الدخول.
+          crt="$OO_PS4_TOOLCHAIN/lib/crtlib.o"
+          syms=$(llvm-nm-18 --defined-only "$crt" || true)
+          echo "$syms"
+          args=()
+          for s in module_start module_stop; do
+            if grep -qE " [TtWw] ${s}$" <<< "$syms"; then args+=(--redefine-sym "${s}=crt_${s}"); fi
+          done
+          CRT="$crt"
+          if [ "${#args[@]}" -gt 0 ]; then
+            llvm-objcopy-18 "${args[@]}" "$crt" crtlib_fixed.o
+            CRT="$PWD/crtlib_fixed.o"
+            echo "Using patched crtlib: ${args[*]}"
+          fi
+
+          build() { make clean all LD_MODE="$1" LD_EXTRA="$2" CRTLIB="$CRT" CXX="$CXX" LD="$LD"; }
+          if ! build -pie ""; then
+            echo "::warning::-pie link failed, retrying with -shared"
+            if ! build -shared ""; then
+              echo "::warning::-shared failed too, retrying -pie with --allow-multiple-definition"
+              build -pie "--allow-multiple-definition"
+            fi
+          fi
+          ls -la build
+          test -s build/ZokiiCorsa.prx || { echo "::error::PRX was not produced"; find build -type f; exit 1; }
+
+      - name: Download and install PC mods
+        run: |
+          set -euo pipefail
+          root=package/data/GoldHEN/plugins/ZokiiCorsa
+          mkdir -p "$root/cars" "$root/tracks" package/data/GoldHEN/plugins/logs
+          touch "$root/cars/.keep" "$root/tracks/.keep" package/data/GoldHEN/plugins/logs/.keep
+
+          if [ -z "$(echo "$MOD_URLS" | tr -d '[:space:]')" ]; then
+            echo "No mod URLs given - building loader only."
+            exit 0
+          fi
+
+          n=0
+          while IFS= read -r url; do
+            url=$(echo "$url" | tr -d '\r' | xargs || true)
+            [ -z "$url" ] && continue
+            n=$((n+1))
+            tmp="$RUNNER_TEMP/mod$n"; mkdir -p "$tmp/x"
+            echo "::group::Mod $n: $url"
+            curl -fL --retry 3 -o "$tmp/mod.archive" "$url"
+            7z x -y -o"$tmp/x" "$tmp/mod.archive" >/dev/null
+            found=0
+
+            # سيارة: أي مجلد فيه ui/ui_car.json
+            while IFS= read -r f; do
+              car=$(dirname "$(dirname "$f")")
+              name=$(basename "$car")
+              echo "  car   -> cars/$name"
+              mkdir -p "$root/cars/$name"; cp -a "$car/." "$root/cars/$name/"
+              found=1
+            done < <(find "$tmp/x" -type f -ipath '*/ui/ui_car.json')
+
+            # حلبة: ui/ui_track.json أو ui/<layout>/ui_track.json
+            while IFS= read -r f; do
+              d=$(dirname "$f")
+              [ "$(basename "$d")" != "ui" ] && d=$(dirname "$d")
+              trk=$(dirname "$d")
+              name=$(basename "$trk")
+              echo "  track -> tracks/$name"
+              mkdir -p "$root/tracks/$name"; cp -a "$trk/." "$root/tracks/$name/"
+              found=1
+            done < <(find "$tmp/x" -type f -ipath '*/ui/*ui_track.json')
+
+            # حالة مجلدات جاهزة: content/cars أو cars/ و tracks/
+            if [ "$found" = 0 ]; then
+              for kind in cars tracks; do
+                src=$(find "$tmp/x" -type d -name "$kind" -print -quit)
+                if [ -n "$src" ]; then
+                  echo "  $kind folder -> $kind/"
+                  cp -a "$src/." "$root/$kind/"; found=1
+                fi
+              done
+            fi
+
+            [ "$found" = 0 ] && echo "::warning::Could not detect car/track in $url (skipped)"
+            echo "::endgroup::"
+          done <<< "$MOD_URLS"
+
+          echo "Installed mod tree:"; find "$root/cars" "$root/tracks" -maxdepth 2 | sed -n '1,60p'
+
+      - name: Package (GoldHEN folder layout)
+        run: |
+          set -euo pipefail
+          out=package/data/GoldHEN/plugins
+          mkdir -p "$out/ZokiiCorsa"
+          cp work/build/ZokiiCorsa.prx "$out/"
+          cp work/config.ini "$out/ZokiiCorsa/config.ini"
+          (cd package && zip -qr ../ZokiiCorsa.zip data)
+          ls -la ZokiiCorsa.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZokiiCorsa
+          path: |
+            work/build/ZokiiCorsa.prx
+            ZokiiCorsa.zip
+          if-no-files-found: error
+
+      - name: Publish release (on tag)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            work/build/ZokiiCorsa.prx
+            ZokiiCorsa.zip
